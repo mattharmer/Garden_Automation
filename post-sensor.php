@@ -3,14 +3,14 @@
 $servername = "localhost";
 
 // REPLACE with your Database name
-$dbname = "REDACTED_DB_NAME";
+$dbname = "YOUR_DB_NAME";
 // REPLACE with Database user
-$username = "REDACTED_DB_USER";
+$username = "YOUR_DB_USER";
 // REPLACE with Database user password
-$password = "REDACTED_DB_PASSWORD";
+$password = "YOUR_DB_PASSWORD";
 
 // Keep this API Key value to be compatible with the ESP32 code provided in the project page. If you change this value, the ESP32 sketch needs to match
-$api_key_value = "REDACTED_API_KEY";
+$api_key_value = "YOUR_API_KEY";
 
 $api_key = $valueDHT11t = $valueDHT11h = $valueTZT  = $valueCSMSV2 = $valueDS18B20 = $valueRELAY01 = "";
 
