@@ -1,13 +1,5 @@
 <?php
 
-// Live server copy. Copy this file to public_html/config.php and fill in the
-// placeholders. config.php is gitignored. Do not commit real credentials.
-// The API key must match API_KEY in the device's config.h.
-
-return [
-    'servername' => 'YOUR_DB_HOST',
-    'dbname' => 'YOUR_DB_NAME',
-    'username' => 'YOUR_DB_USER',
-    'password' => 'YOUR_DB_PASSWORD',
-    'api_key' => 'YOUR_API_KEY',
-];
+// Do not put the live config in the web root.
+// Copy config/config.example.php to config/config.php, one directory above
+// public_html. public_html/.htaccess denies config*.php if one is placed here.

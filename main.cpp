@@ -5,6 +5,7 @@
 // (copy config.example.h; config.h is gitignored).
 
 #include <Arduino.h>
+#include <string.h>
 #include <ESP8266WiFi.h>
 #include <ESP8266HTTPClient.h>
 #include <WiFiClientSecureBearSSL.h>
@@ -14,6 +15,20 @@
 #include <DallasTemperature.h>
 #include "config.h"
 
+#ifndef SERVER_TLS_CA_PEM
+#define SERVER_TLS_CA_PEM ""
+#endif
+#ifndef SERVER_TLS_FINGERPRINT
+#define SERVER_TLS_FINGERPRINT ""
+#endif
+
+#ifdef FORCE_WDT_HANG
+#warning FORCE_WDT_HANG stalls until the watchdog resets. Bench only. Disconnect the pump.
+#endif
+#ifdef ALLOW_INSECURE_TLS
+#warning ALLOW_INSECURE_TLS skips server certificate checks. Do not ship this.
+#endif
+
 const char* ssid     = WIFI_SSID;
 const char* password = WIFI_PASSWORD;
 const char* serverName = SERVER_URL;
@@ -21,9 +36,14 @@ const char* apiKeyValue = API_KEY;
 
 // How long setup() will wait for Wi-Fi before sleeping and retrying.
 const unsigned long WIFI_CONNECT_TIMEOUT_MS = 30000UL;
-// Deep-sleep interval before the next Wi-Fi attempt. GPIO16 (D0) must be
-// tied to RST for the timer to wake the module (PINOUT marks IO16 as Wake).
+// Deep-sleep interval before the next Wi-Fi attempt. Wake requires GPIO16
+// (D0) wired to RST. PINOUT marks IO16 as Wake.
 const uint64_t WIFI_RETRY_SLEEP_US = 60000000ULL;
+
+// RTC user-memory record for the pump ON budget. Magic plus CRC so a blank
+// or corrupt RTC slot is ignored. Survives deep sleep, restart and watchdog
+// reset. A power loss clears it.
+const uint32_t RELAY_RTC_MAGIC = 0x524C5931u; // 'RLY1'
 
 // Hard cap on pump/solenoid ON time within one hourly window. Edit this
 // before flashing if a watering cycle needs longer than 15 minutes.
@@ -67,6 +87,61 @@ unsigned long relayOnAccumMs = 0;
 unsigned long relayTickMs = 0;
 bool relayMaxNotified = false;
 
+struct RelayRtcState {
+  uint32_t crc32;
+  uint32_t magic;
+  uint32_t accumMs;
+};
+
+uint32_t calculateCRC32(const uint8_t *data, size_t length) {
+  uint32_t crc = 0xffffffff;
+  while (length--) {
+    uint8_t c = *data++;
+    for (uint32_t i = 0x80; i > 0; i >>= 1) {
+      bool bit = crc & 0x80000000;
+      if (c & i) {
+        bit = !bit;
+      }
+      crc <<= 1;
+      if (bit) {
+        crc ^= 0x04c11db7;
+      }
+    }
+  }
+  return crc;
+}
+
+uint32_t relayBudgetCrc(uint32_t magic, uint32_t accumMs) {
+  uint8_t bytes[8];
+  memcpy(bytes, &magic, 4);
+  memcpy(bytes + 4, &accumMs, 4);
+  return calculateCRC32(bytes, sizeof(bytes));
+}
+
+void persistRelayBudget() {
+  RelayRtcState state;
+  state.magic = RELAY_RTC_MAGIC;
+  state.accumMs = (uint32_t)relayOnAccumMs;
+  state.crc32 = relayBudgetCrc(state.magic, state.accumMs);
+  ESP.rtcUserMemoryWrite(0, (uint32_t *)&state, sizeof(state));
+}
+
+void loadRelayBudget() {
+  RelayRtcState state;
+  relayOnAccumMs = 0;
+  if (!ESP.rtcUserMemoryRead(0, (uint32_t *)&state, sizeof(state))) {
+    return;
+  }
+  if (state.magic != RELAY_RTC_MAGIC) {
+    return;
+  }
+  if (state.crc32 != relayBudgetCrc(state.magic, state.accumMs)) {
+    return;
+  }
+  relayOnAccumMs = state.accumMs;
+  relayMaxNotified = relayOnAccumMs >= RELAY_MAX_ON_MS;
+}
+
 const int DS18B20pin = 12; // Soil temperature probe on IO12
 float DS18B20val = 0;
 #define ONE_WIRE_BUS 12
@@ -84,14 +159,19 @@ void relayForceOff() {
 
 void relayAccountTime() {
   unsigned long now = millis();
+  unsigned long before = relayOnAccumMs;
   if (relayTickMs != 0 && RELAY01val == 1) {
     relayOnAccumMs += now - relayTickMs;
   }
   relayTickMs = now;
+  if (relayOnAccumMs != before) {
+    persistRelayBudget();
+  }
 }
 
-// Total ON time this hour is capped. A dry reading cannot hold the solenoid
-// on past RELAY_MAX_ON_MS; the next hour (loop entry) gets a fresh budget.
+// Total ON time is capped. The used budget is kept in RTC memory, so a
+// reboot, watchdog reset or deep sleep does not grant another 15 minutes.
+// A finished hour (resetHourAccumulators) clears it.
 void relayApply(bool wantOn) {
   relayAccountTime();
   if (wantOn && relayOnAccumMs < RELAY_MAX_ON_MS) {
@@ -124,10 +204,14 @@ void resetHourAccumulators() {
   RELAY01tim = 0;
   TZTshd = 0;
   TZTfin = 0;
+  relayOnAccumMs = 0;
+  relayMaxNotified = false;
+  relayTickMs = millis();
+  persistRelayBudget();
 }
 
-// Feeds the software watchdog while waiting, and drops the relay if this
-// hour's ON budget is spent. delay() also yields, so the soft WDT stays fed.
+// The software watchdog fires in about 3.2s if it is not fed. Slices here
+// are 100ms. delay() yields, and ESP.wdtFeed() feeds the watchdog as well.
 void waitBetweenSamples() {
   unsigned long start = millis();
   while ((millis() - start) < (unsigned long)valueTime) {
@@ -154,14 +238,24 @@ void setup() {
   pinMode(RELAY01pin, OUTPUT);
   digitalWrite(RELAY01pin, RELAY_OFF_LEVEL);
   RELAY01val = 0;
+  // Keep whatever ON time was already used. millis() restarts on boot, so
+  // the tick is rebased and the relay is OFF until a new sample asks for it.
+  loadRelayBudget();
+  relayTickMs = millis();
 
-  // Software WDT is restarted here. The timeout argument is not applied by
-  // this core; delay(), yield() and ESP.wdtFeed() keep it serviced. If they
-  // stop, the hardware watchdog resets the chip and setup() forces the relay OFF.
-  ESP.wdtEnable(WDTO_8S);
+  // The core's software watchdog is about 3.2s. ESP.wdtEnable() does not
+  // apply the timeout it is given. If the software watchdog is not fed, the
+  // hardware watchdog resets the chip in about 6s, and setup() drives the
+  // relay OFF again. Every wait below yields or feeds well inside 3.2s.
   ESP.wdtFeed();
 
   Serial.begin(115200);
+
+#ifdef FORCE_WDT_HANG
+  Serial.println("FORCE_WDT_HANG: relay is OFF; stalling until the watchdog resets");
+  while (true) {
+  }
+#endif
 
   pinMode(TZTpin, INPUT);
   pinMode(DS18B20pin, INPUT);
@@ -188,14 +282,13 @@ void setup() {
   while (WiFi.status() != WL_CONNECTED) {
     if (millis() - wifiStart >= WIFI_CONNECT_TIMEOUT_MS) {
       Serial.println();
-      Serial.println("WiFi connect timeout; relay OFF, deep sleep, then retry");
+      Serial.println("WiFi connect timeout; relay OFF, deep sleep");
       relayForceOff();
+      persistRelayBudget();
+      // ESP.deepSleep() does not return. Wake requires GPIO16 (D0) wired to
+      // RST. Without that wire the chip stays asleep until power is cycled,
+      // so there is no watering and no retry until then.
       ESP.deepSleep(WIFI_RETRY_SLEEP_US);
-      // If GPIO16 is not tied to RST, execution continues instead of spinning.
-      delay(1000);
-      yield();
-      ESP.wdtFeed();
-      break;
     }
     delay(500);
     yield();
@@ -234,8 +327,7 @@ void loop() {
   int CSMSV2array[valueCount] = {};
   int CSMSV2index = 0;
 
-  relayOnAccumMs = 0;
-  relayMaxNotified = false;
+  // Do not clear relayOnAccumMs here. A reboot must not start a new budget.
   relayTickMs = millis();
 
   while (sensorCount < valueCount) {
@@ -336,29 +428,43 @@ void loop() {
     Serial.println(TZTfin);
 
     relayGuard();
+    ESP.wdtFeed();
     if (WiFi.status() == WL_CONNECTED) {
       BearSSL::WiFiClientSecure client;
       // Smaller TLS buffers keep the handshake inside the D1 mini's heap.
       client.setBufferSizes(1024, 512);
       bool tlsReady = false;
-      if (SERVER_TLS_FINGERPRINT[0] != '\0') {
+      if (strlen(SERVER_TLS_CA_PEM) > 0) {
+        static BearSSL::X509List trustAnchors(SERVER_TLS_CA_PEM);
+        client.setTrustAnchors(&trustAnchors);
+        tlsReady = true;
+      } else if (SERVER_TLS_FINGERPRINT[0] != '\0') {
         if (!client.setFingerprint(SERVER_TLS_FINGERPRINT)) {
           Serial.println("TLS fingerprint rejected; not posting");
           relayForceOff();
         } else {
           tlsReady = true;
         }
-      } else {
-        // setInsecure() does not authenticate the server. The POST is still
-        // encrypted, but anyone on the path can present their own certificate,
-        // read the API key, and forge readings. Put the server certificate
-        // SHA1 in SERVER_TLS_FINGERPRINT in config.h to close that.
+      }
+#if defined(ALLOW_INSECURE_TLS)
+      else {
+        // Opt-in only. The POST is encrypted but the server is not checked,
+        // so a network attacker can read the API key and forge readings.
+        Serial.println("WARNING: ALLOW_INSECURE_TLS; server certificate is not checked");
         client.setInsecure();
         tlsReady = true;
       }
+#else
+      else {
+        Serial.println("TLS not configured; refusing to post");
+        relayForceOff();
+      }
+#endif
 
       if (tlsReady) {
         HTTPClient http;
+        // Stay inside the ~3.2s software watchdog if a library call blocks.
+        http.setTimeout(2500);
         if (http.begin(client, serverName)) {
           http.addHeader("Content-Type", "application/x-www-form-urlencoded");
           String httpRequestData = String("api_key=") + apiKeyValue
@@ -368,8 +474,18 @@ void loop() {
             + "&valueCSMSV2=" + String(CSMSV2pct)
             + "&valueDS18B20=" + String(DS18B20val)
             + "&valueRELAY01=" + String(RELAY01tim);
-          Serial.print("httpRequestData: ");
-          Serial.println(httpRequestData);
+          Serial.print("POST DHT11t=");
+          Serial.print(dhtTemperature);
+          Serial.print(" DHT11h=");
+          Serial.print(dhtHumidity);
+          Serial.print(" TZT=");
+          Serial.print(TZTfin);
+          Serial.print(" CSMSV2=");
+          Serial.print(CSMSV2pct);
+          Serial.print(" DS18B20=");
+          Serial.print(DS18B20val);
+          Serial.print(" RELAY01=");
+          Serial.println(RELAY01tim);
           int httpResponseCode = http.POST(httpRequestData);
 
           if (httpResponseCode > 0) {

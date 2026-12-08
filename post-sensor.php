@@ -1,19 +1,50 @@
 <?php
 
-// Duplicate of public_html/post-sensor.php, kept so older copies of the tree
-// still have the script. The live server file is public_html/post-sensor.php
-// (the site document root). This root copy is safe to remove later.
-// Same prepared-statement insert, so it is not an open SQL path if it is hit.
+// Duplicate of public_html/post-sensor.php. The live server file is
+// public_html/post-sensor.php. This root copy is safe to remove later.
+// Credentials are read from config/config.php, outside the web root.
 
-$configFile = __DIR__ . '/config.php';
-if (!is_readable($configFile)) {
-    http_response_code(500);
-    echo 'Server configuration missing.';
+function load_sensor_config() {
+    $candidates = [
+        __DIR__ . '/config/config.php',
+        dirname(__DIR__) . '/config/config.php',
+        __DIR__ . '/config.php',
+    ];
+    foreach ($candidates as $path) {
+        if (!is_readable($path)) {
+            continue;
+        }
+        $config = require $path;
+        if (is_array($config)) {
+            return $config;
+        }
+    }
+    return null;
+}
+
+function reject_method_unless_post() {
+    if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
+        return;
+    }
+    header('Allow: POST');
+    http_response_code(405);
+    echo 'Method not allowed.';
     exit;
 }
 
-$config = require $configFile;
-if (!is_array($config)) {
+function require_api_key($expected) {
+    $api_key = $_POST['api_key'] ?? '';
+    if (!is_string($api_key) || $expected === '' || !hash_equals($expected, $api_key)) {
+        http_response_code(401);
+        echo 'Wrong API Key provided.';
+        exit;
+    }
+}
+
+reject_method_unless_post();
+
+$config = load_sensor_config();
+if ($config === null) {
     http_response_code(500);
     echo 'Server configuration missing.';
     exit;
@@ -25,35 +56,32 @@ $username = (string)($config['username'] ?? '');
 $password = (string)($config['password'] ?? '');
 $api_key_value = (string)($config['api_key'] ?? '');
 
-if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
-    echo 'No data posted with HTTP POST.';
-    exit;
-}
+require_api_key($api_key_value);
 
-$api_key = $_POST['api_key'] ?? '';
-if (!is_string($api_key) || $api_key_value === '' || !hash_equals($api_key_value, $api_key)) {
-    echo 'Wrong API Key provided.';
-    exit;
-}
-
-$fields = [
-    'valueDHT11t',
-    'valueDHT11h',
-    'valueTZT',
-    'valueCSMSV2',
-    'valueDS18B20',
-    'valueRELAY01',
+$ranges = [
+    'valueDHT11t' => [-40.0, 85.0],
+    'valueDHT11h' => [0.0, 100.0],
+    'valueTZT' => [0.0, 60.0],
+    'valueCSMSV2' => [0.0, 1024.0],
+    'valueDS18B20' => [-40.0, 85.0],
+    'valueRELAY01' => [0.0, 60.0],
 ];
 
 $values = [];
-foreach ($fields as $field) {
+foreach ($ranges as $field => $bounds) {
     if (!isset($_POST[$field]) || is_array($_POST[$field])) {
         http_response_code(400);
         echo 'Invalid ' . htmlspecialchars($field, ENT_QUOTES, 'UTF-8') . '.';
         exit;
     }
     $raw = trim((string)$_POST[$field]);
-    if ($raw === '' || strlen($raw) > 32 || !is_numeric($raw) || !is_finite((float)$raw)) {
+    if ($raw === '' || strlen($raw) > 32 || !is_numeric($raw)) {
+        http_response_code(400);
+        echo 'Invalid ' . htmlspecialchars($field, ENT_QUOTES, 'UTF-8') . '.';
+        exit;
+    }
+    $number = (float)$raw;
+    if (!is_finite($number) || $number < $bounds[0] || $number > $bounds[1]) {
         http_response_code(400);
         echo 'Invalid ' . htmlspecialchars($field, ENT_QUOTES, 'UTF-8') . '.';
         exit;
