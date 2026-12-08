@@ -4,3 +4,8 @@ Thumbs.db
 fp-info-cache
 *-backups/
 .env
+
+# Local secrets. Copy the example files and fill them in.
+# config/config.php is the live PHP config and lives outside public_html.
+config.h
+config.php

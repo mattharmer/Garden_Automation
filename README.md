@@ -51,6 +51,29 @@ Part close-ups (buck converter, BMS board) are in `images/parts/`. Module refere
 
 Workshop notes also list later ideas (a custom PCB, a second case, SSL, device login). Those are notes, not a claim that they were finished.
 
+## Firmware limits
+
+Built for the Wemos D1 mini with ESP8266 Arduino core 3.1.2 (`esp8266:esp8266:d1_mini`). That build used 60667 of 65536 bytes of IRAM, about 92%, almost all of it the Wi-Fi stack, BearSSL and the core. Do not add ISRs or `IRAM_ATTR` / `ICACHE_RAM_ATTR` functions without compiling again and checking that figure. A different core version can move it.
+
+The pump on-time cap is 15 minutes of ON time. The amount already used is stored in RTC memory with a magic value and a CRC, so a reboot, a watchdog reset, deep sleep, or a failed DHT11 or moisture read does not hand out a fresh 15 minutes. A finished hour clears it. A power loss clears RTC memory. The software watchdog is about 3.2 seconds and the hardware watchdog about 6 seconds. `ESP.wdtEnable()` does not apply an 8 second timeout on this core.
+
+Deep sleep does not return. Waking from it requires GPIO16 (D0) wired to RST. Without that wire the board stays asleep until power is cycled.
+
+`public_html/.htaccess` denies `config*.php` and dotfiles when the site runs on Apache. nginx does not read that file; it needs an equivalent `location` rule.
+
+BearSSL checks a certificate's not-before and not-after dates only when the clock is set. With no NTP sync those dates are not checked properly. Set the clock with `configTime()` and an NTP server, or call `setX509Time()` on the TLS client, before relying on a CA.
+
+## Bench test the relay
+
+Disconnect the pump and the solenoid before this. Use a meter or an LED on the relay input (IO14 / D5). The sketch treats the module as active-low, so OFF is HIGH. That matches the sketch that was flashed before, and it is not proven for every relay board. The Wemos relay shield is active-high. If the relay clicks on at any step below, swap `RELAY_ON_LEVEL` and `RELAY_OFF_LEVEL`, or add the pull-up, and do not connect water until the relay stays off.
+
+1. Power up. The relay must stay OFF.
+2. Press the reset button. The relay must stay OFF.
+3. In `config.h`, uncomment `FORCE_WDT_HANG`, flash, and power up. The board should reset itself within a few seconds. The relay must stay OFF through the hang and after `setup()` runs again. Comment the define back out and flash the normal sketch before leaving the bench.
+4. With GPIO16 (D0) wired to RST, use a wrong Wi-Fi SSID so setup times out. After about 30 seconds the board deep-sleeps. On wake the relay must still be OFF.
+
+GPIO14 floats until `setup()` drives it, and deep sleep does not promise to hold the pin. If the module energises when the input floats, add a 10 kΩ pull-up from the relay IN pin to the module's logic supply (the same rail as its VCC). Add a cutoff that does not depend on this firmware: a float switch or a timer relay in series with the pump supply.
+
 ## What this shows
 
 A complete loop from sensors and a relay through to a small server endpoint, with the case and the board mapped so someone else can follow it.
