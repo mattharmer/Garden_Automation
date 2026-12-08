@@ -4,3 +4,7 @@ Thumbs.db
 fp-info-cache
 *-backups/
 .env
+
+# Local secrets. Copy config.example.h / config.example.php and fill them in.
+config.h
+config.php

@@ -1,61 +1,108 @@
 <?php
 
-$servername = "localhost";
+// Live sensor ingest (document root). Database credentials and the API key
+// come from config.php beside this file. See config.example.php.
 
-// REPLACE with your Database name
-$dbname = "YOUR_DB_NAME";
-// REPLACE with Database user
-$username = "YOUR_DB_USER";
-// REPLACE with Database user password
-$password = "YOUR_DB_PASSWORD";
+$configFile = __DIR__ . '/config.php';
+if (!is_readable($configFile)) {
+    http_response_code(500);
+    echo 'Server configuration missing.';
+    exit;
+}
 
-// Keep this API Key value to be compatible with the ESP32 code provided in the project page. If you change this value, the ESP32 sketch needs to match
-$api_key_value = "YOUR_API_KEY";
+$config = require $configFile;
+if (!is_array($config)) {
+    http_response_code(500);
+    echo 'Server configuration missing.';
+    exit;
+}
 
-$api_key = $valueDHT11t = $valueDHT11h = $valueTZT  = $valueCSMSV2 = $valueDS18B20 = $valueRELAY01 = "";
+$servername = (string)($config['servername'] ?? '');
+$dbname = (string)($config['dbname'] ?? '');
+$username = (string)($config['username'] ?? '');
+$password = (string)($config['password'] ?? '');
+$api_key_value = (string)($config['api_key'] ?? '');
 
-if ($_SERVER["REQUEST_METHOD"] == "POST") {
-    $api_key = test_input($_POST["api_key"]);
-    if($api_key == $api_key_value) {
-        $valueDHT11t = test_input($_POST["valueDHT11t"]);
-        $valueDHT11h = test_input($_POST["valueDHT11h"]);
-        $valueTZT = test_input($_POST["valueTZT"]);
-        $valueCSMSV2 = test_input($_POST["valueCSMSV2"]);
-        $valueDS18B20 = test_input($_POST["valueDS18B20"]);
-        $valueRELAY01 = test_input($_POST["valueRELAY01"]);
+if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
+    echo 'No data posted with HTTP POST.';
+    exit;
+}
 
+$api_key = $_POST['api_key'] ?? '';
+if (!is_string($api_key) || $api_key_value === '' || !hash_equals($api_key_value, $api_key)) {
+    echo 'Wrong API Key provided.';
+    exit;
+}
 
-        // Create connection
-        $conn = new mysqli($servername, $username, $password, $dbname);
-        // Check connection
-        if ($conn->connect_error) {
-            die("Connection failed: " . $conn->connect_error);
-        } 
-        
-        $sql = "INSERT INTO Sensor (valueDHT11t, valueDHT11h, valueTZT, valueCSMSV2, valueDS18B20, valueRELAY01)
-        VALUES ('" . $valueDHT11t . "', '" . $valueDHT11h . "', '" . $valueTZT . "', '" . $valueCSMSV2 . "', '" . $valueDS18B20 . "', '" . $valueRELAY01 . "')";
-        
-        if ($conn->query($sql) === TRUE) {
-            echo "New record created successfully";
-        } 
-        else {
-            echo "Error: " . $sql . "<br>" . $conn->error;
-        }
-    
-        $conn->close();
+$fields = [
+    'valueDHT11t',
+    'valueDHT11h',
+    'valueTZT',
+    'valueCSMSV2',
+    'valueDS18B20',
+    'valueRELAY01',
+];
+
+$values = [];
+foreach ($fields as $field) {
+    if (!isset($_POST[$field]) || is_array($_POST[$field])) {
+        http_response_code(400);
+        echo 'Invalid ' . htmlspecialchars($field, ENT_QUOTES, 'UTF-8') . '.';
+        exit;
     }
-    else {
-        echo "Wrong API Key provided.";
+    $raw = trim((string)$_POST[$field]);
+    if ($raw === '' || strlen($raw) > 32 || !is_numeric($raw) || !is_finite((float)$raw)) {
+        http_response_code(400);
+        echo 'Invalid ' . htmlspecialchars($field, ENT_QUOTES, 'UTF-8') . '.';
+        exit;
     }
-
-}
-else {
-    echo "No data posted with HTTP POST.";
+    $values[$field] = $raw;
 }
 
-function test_input($data) {
-    $data = trim($data);
-    $data = stripslashes($data);
-    $data = htmlspecialchars($data);
-    return $data;
+$valueDHT11t = $values['valueDHT11t'];
+$valueDHT11h = $values['valueDHT11h'];
+$valueTZT = $values['valueTZT'];
+$valueCSMSV2 = $values['valueCSMSV2'];
+$valueDS18B20 = $values['valueDS18B20'];
+$valueRELAY01 = $values['valueRELAY01'];
+
+// PHP 8+ throws on mysqli errors by default. Report them as a generic failure.
+mysqli_report(MYSQLI_REPORT_OFF);
+
+$conn = @new mysqli($servername, $username, $password, $dbname);
+if ($conn->connect_error) {
+    error_log('post-sensor connection failed');
+    http_response_code(500);
+    echo 'Connection failed.';
+    exit;
 }
+
+$sql = 'INSERT INTO Sensor (valueDHT11t, valueDHT11h, valueTZT, valueCSMSV2, valueDS18B20, valueRELAY01) VALUES (?, ?, ?, ?, ?, ?)';
+$stmt = $conn->prepare($sql);
+if ($stmt === false) {
+    error_log('post-sensor prepare failed');
+    http_response_code(500);
+    echo 'Insert failed.';
+    $conn->close();
+    exit;
+}
+
+$bound = $stmt->bind_param(
+    'ssssss',
+    $valueDHT11t,
+    $valueDHT11h,
+    $valueTZT,
+    $valueCSMSV2,
+    $valueDS18B20,
+    $valueRELAY01
+);
+if ($bound === false || $stmt->execute() === false) {
+    error_log('post-sensor insert failed');
+    http_response_code(500);
+    echo 'Insert failed.';
+} else {
+    echo 'New record created successfully';
+}
+
+$stmt->close();
+$conn->close();
