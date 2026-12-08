@@ -55,9 +55,13 @@ Workshop notes also list later ideas (a custom PCB, a second case, SSL, device l
 
 Built for the Wemos D1 mini with ESP8266 Arduino core 3.1.2 (`esp8266:esp8266:d1_mini`). That build used 60667 of 65536 bytes of IRAM, about 92%, almost all of it the Wi-Fi stack, BearSSL and the core. Do not add ISRs or `IRAM_ATTR` / `ICACHE_RAM_ATTR` functions without compiling again and checking that figure. A different core version can move it.
 
-The pump on-time cap is 15 minutes of ON time. The amount already used is stored in RTC memory with a magic value and a CRC, so a reboot, a watchdog reset or deep sleep does not hand out a fresh 15 minutes. A power loss clears RTC memory. The software watchdog is about 3.2 seconds and the hardware watchdog about 6 seconds. `ESP.wdtEnable()` does not apply an 8 second timeout on this core.
+The pump on-time cap is 15 minutes of ON time. The amount already used is stored in RTC memory with a magic value and a CRC, so a reboot, a watchdog reset, deep sleep, or a failed DHT11 or moisture read does not hand out a fresh 15 minutes. A finished hour clears it. A power loss clears RTC memory. The software watchdog is about 3.2 seconds and the hardware watchdog about 6 seconds. `ESP.wdtEnable()` does not apply an 8 second timeout on this core.
 
 Deep sleep does not return. Waking from it requires GPIO16 (D0) wired to RST. Without that wire the board stays asleep until power is cycled.
+
+`public_html/.htaccess` denies `config*.php` and dotfiles when the site runs on Apache. nginx does not read that file; it needs an equivalent `location` rule.
+
+BearSSL checks a certificate's not-before and not-after dates only when the clock is set. With no NTP sync those dates are not checked properly. Set the clock with `configTime()` and an NTP server, or call `setX509Time()` on the TLS client, before relying on a CA.
 
 ## Bench test the relay
 

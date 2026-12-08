@@ -151,7 +151,12 @@ DeviceAddress insideThermometer, outsideThermometer;
 
 int sensorCount = 0; // The current count of sensor reads
 
+void relayAccountTime();
+
 void relayForceOff() {
+  // Count the time since the last tick before clearing the ON flag.
+  // Doing this afterwards drops that interval from the RTC budget.
+  relayAccountTime();
   digitalWrite(RELAY01pin, RELAY_OFF_LEVEL);
   RELAY01val = 0;
   relayTickMs = millis();
@@ -170,8 +175,8 @@ void relayAccountTime() {
 }
 
 // Total ON time is capped. The used budget is kept in RTC memory, so a
-// reboot, watchdog reset or deep sleep does not grant another 15 minutes.
-// A finished hour (resetHourAccumulators) clears it.
+// reboot, watchdog reset, deep sleep, or a failed sensor read does not grant
+// another 15 minutes. Only a finished hour (resetHourAccumulators) clears it.
 void relayApply(bool wantOn) {
   relayAccountTime();
   if (wantOn && relayOnAccumMs < RELAY_MAX_ON_MS) {
@@ -195,7 +200,22 @@ void relayGuard() {
   }
 }
 
-void resetHourAccumulators() {
+// A blocking call cannot turn the pump off at the moment the budget runs
+// out. If that call could cross the cap, stop before it starts.
+void relayGuardForBlock(unsigned long blockMs) {
+  relayAccountTime();
+  if (RELAY01val == 1 && relayOnAccumMs + blockMs >= RELAY_MAX_ON_MS) {
+    relayForceOff();
+    if (!relayMaxNotified) {
+      Serial.println("Relay max on-time - Pump Forced OFF");
+      relayMaxNotified = true;
+    }
+  }
+}
+
+// Sample and report counters for one pass. The pump budget is separate and
+// stays in RTC memory when a sensor read fails.
+void resetSampleCounters() {
   sensorCount = 0;
   CSMSV2sum = 0;
   CSMSV2fin = 0;
@@ -204,6 +224,10 @@ void resetHourAccumulators() {
   RELAY01tim = 0;
   TZTshd = 0;
   TZTfin = 0;
+}
+
+void resetHourAccumulators() {
+  resetSampleCounters();
   relayOnAccumMs = 0;
   relayMaxNotified = false;
   relayTickMs = millis();
@@ -384,10 +408,11 @@ void loop() {
     DHT11hval = dhtTemperature;
     if (isnan(dhtHumidity) || isnan(dhtTemperature)) {
       Serial.println(F("Failed to read from DHT sensor!"));
-      // Drop the hour. sensorCount must return to 0 or the next loop() skips
-      // sampling and averages an empty array (and would divide by zero).
+      // Drop this pass's samples. sensorCount must return to 0 or the next
+      // loop() skips sampling. The pump budget stays in RTC memory, so a
+      // dead DHT11 cannot start a fresh 15 minutes.
       relayForceOff();
-      resetHourAccumulators();
+      resetSampleCounters();
       return;
     }
     Serial.print(F("Humidity: "));
@@ -401,7 +426,7 @@ void loop() {
     if (samples <= 0) {
       Serial.println(F("No moisture samples; skipping hour"));
       relayForceOff();
-      resetHourAccumulators();
+      resetSampleCounters();
       return;
     }
     for (int i = 0; i < samples; i++) {
@@ -413,6 +438,11 @@ void loop() {
     Serial.print("Average of array: ");
     Serial.println(CSMSV2fin);
     CSMSV2pct = map(CSMSV2fin, wet, dry, 100, 0);
+    if (CSMSV2pct < 0) {
+      CSMSV2pct = 0;
+    } else if (CSMSV2pct > 100) {
+      CSMSV2pct = 100;
+    }
     Serial.print(" - Soil Moisture: ");
     Serial.print(CSMSV2pct);
     Serial.println("%");
@@ -436,8 +466,13 @@ void loop() {
       bool tlsReady = false;
       if (strlen(SERVER_TLS_CA_PEM) > 0) {
         static BearSSL::X509List trustAnchors(SERVER_TLS_CA_PEM);
-        client.setTrustAnchors(&trustAnchors);
-        tlsReady = true;
+        if (trustAnchors.getCount() == 0) {
+          Serial.println("TLS CA rejected; not posting");
+          relayForceOff();
+        } else {
+          client.setTrustAnchors(&trustAnchors);
+          tlsReady = true;
+        }
       } else if (SERVER_TLS_FINGERPRINT[0] != '\0') {
         if (!client.setFingerprint(SERVER_TLS_FINGERPRINT)) {
           Serial.println("TLS fingerprint rejected; not posting");
@@ -464,7 +499,11 @@ void loop() {
       if (tlsReady) {
         HTTPClient http;
         // Stay inside the ~3.2s software watchdog if a library call blocks.
-        http.setTimeout(2500);
+        const uint16_t httpTimeoutMs = 2500;
+        http.setTimeout(httpTimeoutMs);
+        // POST does not return until the timeout. Stop first if that wait
+        // would run the pump past the cap, then account the real duration.
+        relayGuardForBlock(httpTimeoutMs);
         if (http.begin(client, serverName)) {
           http.addHeader("Content-Type", "application/x-www-form-urlencoded");
           String httpRequestData = String("api_key=") + apiKeyValue
@@ -487,6 +526,7 @@ void loop() {
           Serial.print(" RELAY01=");
           Serial.println(RELAY01tim);
           int httpResponseCode = http.POST(httpRequestData);
+          relayGuard();
 
           if (httpResponseCode > 0) {
             Serial.print("HTTP Response code: ");

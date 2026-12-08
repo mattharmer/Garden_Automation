@@ -4,21 +4,15 @@
 // config/config.php (see config/config.example.php).
 
 function load_sensor_config() {
-    $candidates = [
-        dirname(__DIR__) . '/config/config.php',
-        __DIR__ . '/config/config.php',
-        __DIR__ . '/config.php',
-    ];
-    foreach ($candidates as $path) {
-        if (!is_readable($path)) {
-            continue;
-        }
-        $config = require $path;
-        if (is_array($config)) {
-            return $config;
-        }
+    $path = dirname(__DIR__) . '/config/config.php';
+    if (!is_readable($path)) {
+        return null;
     }
-    return null;
+    $config = require $path;
+    if (!is_array($config)) {
+        return null;
+    }
+    return $config;
 }
 
 function reject_method_unless_post() {
@@ -45,7 +39,6 @@ reject_method_unless_post();
 $config = load_sensor_config();
 if ($config === null) {
     http_response_code(500);
-    echo 'Server configuration missing.';
     exit;
 }
 

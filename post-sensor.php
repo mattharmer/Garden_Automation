@@ -5,21 +5,17 @@
 // Credentials are read from config/config.php, outside the web root.
 
 function load_sensor_config() {
-    $candidates = [
-        __DIR__ . '/config/config.php',
-        dirname(__DIR__) . '/config/config.php',
-        __DIR__ . '/config.php',
-    ];
-    foreach ($candidates as $path) {
-        if (!is_readable($path)) {
-            continue;
-        }
-        $config = require $path;
-        if (is_array($config)) {
-            return $config;
-        }
+    // This duplicate sits at the repo root, so the config outside public_html
+    // is config/config.php here. Nothing beside this script is consulted.
+    $path = __DIR__ . '/config/config.php';
+    if (!is_readable($path)) {
+        return null;
     }
-    return null;
+    $config = require $path;
+    if (!is_array($config)) {
+        return null;
+    }
+    return $config;
 }
 
 function reject_method_unless_post() {
@@ -46,7 +42,6 @@ reject_method_unless_post();
 $config = load_sensor_config();
 if ($config === null) {
     http_response_code(500);
-    echo 'Server configuration missing.';
     exit;
 }
 
